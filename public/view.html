@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Transmisión en vivo</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%; height: 100%;
+    background: #000;
+    overflow: hidden;
+  }
+
+  #video {
+    width: 100%; height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+
+  /* Overlay de estado — solo visible cuando no hay stream */
+  #statusOverlay {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    gap: 16px;
+    background: #000;
+    color: #fff;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    transition: opacity 0.6s;
+  }
+  #statusOverlay.hidden { opacity: 0; pointer-events: none; }
+
+  .spinner {
+    width: 40px; height: 40px;
+    border: 3px solid #ffffff22;
+    border-top-color: #2ea86b;
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  #statusMsg {
+    font-size: 1.1rem;
+    color: #7d8590;
+    text-align: center;
+    max-width: 300px;
+    line-height: 1.5;
+  }
+
+  .dot-live {
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    background: #3dd68c;
+    box-shadow: 0 0 8px #3dd68c;
+    animation: pulse 1.5s infinite;
+    display: none;
+  }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+</style>
+</head>
+<body>
+
+<div id="statusOverlay">
+  <div class="spinner" id="spinner"></div>
+  <div class="dot-live" id="dotLive"></div>
+  <div id="statusMsg">Conectando con el servidor…</div>
+</div>
+
+<video id="video" autoplay playsinline></video>
+
+<script>
+const params = new URLSearchParams(location.search);
+const room = params.get('room') || 'default';
+
+let ws, pc, reconnectTimer;
+const RECONNECT_DELAY = 4000;
+
+function setMsg(text) {
+  document.getElementById('statusMsg').textContent = text;
+}
+
+function showOverlay(show) {
+  document.getElementById('statusOverlay').classList.toggle('hidden', !show);
+}
+
+function setLiveIndicator(live) {
+  document.getElementById('spinner').style.display = live ? 'none' : '';
+  document.getElementById('dotLive').style.display = live ? '' : 'none';
+}
+
+function connect() {
+  clearTimeout(reconnectTimer);
+  setMsg('Conectando con el servidor…');
+  showOverlay(true);
+  setLiveIndicator(false);
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}`);
+
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'viewer-join', roomId: room }));
+    setMsg('Esperando transmisión…');
+  };
+
+  ws.onmessage = async (e) => {
+    const msg = JSON.parse(e.data);
+
+    if (msg.type === 'viewer-ready') {
+      if (!msg.hasBroadcaster) setMsg('Esperando que inicie la transmisión…');
+    }
+
+    if (msg.type === 'broadcaster-available') {
+      setMsg('Broadcaster disponible, conectando…');
+    }
+
+    if (msg.type === 'offer') {
+      await handleOffer(msg.offer);
+    }
+
+    if (msg.type === 'ice-candidate' && msg.from === 'broadcaster') {
+      if (pc && msg.candidate) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+    }
+
+    if (msg.type === 'broadcaster-disconnected') {
+      setLiveIndicator(false);
+      setMsg('La transmisión ha terminado.\nReconectando automáticamente…');
+      showOverlay(true);
+      if (pc) { pc.close(); pc = null; }
+      reconnectTimer = setTimeout(connect, RECONNECT_DELAY);
+    }
+  };
+
+  ws.onclose = () => {
+    setMsg('Conexión perdida. Reconectando…');
+    showOverlay(true);
+    setLiveIndicator(false);
+    reconnectTimer = setTimeout(connect, RECONNECT_DELAY);
+  };
+
+  ws.onerror = () => ws.close();
+}
+
+async function handleOffer(offer) {
+  if (pc) pc.close();
+
+  pc = new RTCPeerConnection({
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' }
+    ]
+  });
+
+  pc.ontrack = (e) => {
+    const video = document.getElementById('video');
+    if (!video.srcObject) video.srcObject = new MediaStream();
+    video.srcObject.addTrack(e.track);
+  };
+
+  pc.onicecandidate = (e) => {
+    if (e.candidate) {
+      ws.send(JSON.stringify({ type: 'ice-candidate', candidate: e.candidate }));
+    }
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') {
+      showOverlay(false);
+      setLiveIndicator(true);
+    }
+    if (['disconnected', 'failed'].includes(pc.connectionState)) {
+      setMsg('Stream interrumpido. Reconectando…');
+      showOverlay(true);
+      setLiveIndicator(false);
+      reconnectTimer = setTimeout(connect, RECONNECT_DELAY);
+    }
+  };
+
+  await pc.setRemoteDescription(new RTCSessionDescription(offer));
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  ws.send(JSON.stringify({ type: 'answer', answer }));
+}
+
+connect();
+</script>
+</body>
+</html>
